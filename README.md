@@ -23,7 +23,7 @@
 | System agent | Use it when you want to… |
 |---|---|
 | `agent-architect` | Decide whether a need calls for a prompt, skill, tool, or agent, then create an agent when justified — no web access required. |
-| `agent-architect-web` | Same role, with web research when external or unstable information matters; requires `pi-web-access`. |
+| `agent-architect-web` | Same role, with web research when external or unstable information matters; requires the `web_explore` tool. |
 | `agent-skill-creator` | Compare existing public skills, create or adapt a standards-compliant skill, and install it safely. |
 | `agent-pi-engineer` | Design, create, or modify maintainable Pi extensions — tools, commands, events, UI, or packages — with adaptive planning and targeted validation. |
 | `agent-session-reviewer` | Audit a session, including decision quality, tool usage, missed parallelism, and opportunities for agents, skills, or tools. |
@@ -105,17 +105,17 @@ The architect first checks existing capabilities and challenges whether a new ag
 
 `agent-architect` is the offline default. It works with pi alone, including when `pi-fff` replaces pi's native `find` and `grep` tools.
 
-Use `agent-architect-web` only when research on external or unstable information is needed. Install its required extension, then reload pi:
+Use `agent-architect-web` only when research on external or unstable information is needed. Install the extension that provides `web_explore`, then reload pi:
 
 ```bash
-pi install npm:pi-web-access
+pi install npm:@demigodmode/pi-web-agent
 ```
 
 ```text
 /reload
 ```
 
-If `pi-web-access` is absent, activating `agent-architect-web` is refused with this installation command and a reminder to use `/agent agent-architect` instead.
+Its frontmatter declares `requiresTools: [web_explore]`. When that tool is not registered, activation is refused with the missing tool and its install command, so the agent never answers from memory while its prompt claims it verified externally.
 
 ### Create or reuse a skill
 
@@ -184,9 +184,123 @@ The `delegate` tool runs a focused task in an isolated in-process session:
 
 ```text
 delegate agent=<name> task=<task with all required context>
+delegate agent=<name> effort=<low|medium|high> task=<task with all required context>
+delegate effort=<low|medium|high> task=<task with all required context>
+delegate task=<task with all required context>
 ```
 
-The sub-agent runs in an isolated SDK session with its own composed prompt, tools, model, and thinking level. Output is streamed back with token, cost, duration, and tool-call metrics. Delegation is useful when the main agent should keep its role or context while a specialist handles a bounded subtask. The bundled `planner` delegates only to `code-explorer`, which returns targeted code excerpts rather than an implementation analysis.
+With `agent`, the sub-agent runs in an isolated SDK session with its own composed prompt, tools, model, and thinking level. Output is streamed back with token, cost, duration, and tool-call metrics. Delegation is useful when the main agent should keep its role or context while a specialist handles a bounded subtask. The bundled `planner` delegates only to `code-explorer`, which returns targeted code excerpts rather than an implementation analysis.
+
+Without `agent`, the task runs in a generic sub-agent named `subagent`. It inherits your session's model, thinking level, authentication, and effective tool set (minus `delegate`, which no sub-session has), and keeps pi's default system prompt plus the delegation notice. Use it to hand off a bounded task — a long exploration, a self-contained piece of work — when no specialized agent fits, or when you ask for a delegation without naming one. It is not a clone of the calling session: it does not inherit the active agent's system prompt.
+
+### Effort tiers
+
+Pass `effort=<low|medium|high>` to run a delegation on one of three cost/quality tiers you define. The calling agent picks the tier; you choose the model and reasoning level behind each one:
+
+```json
+{
+  "delegateEfforts": {
+    "low": { "model": "provider/fast", "thinkingLevel": "low" },
+    "medium": "provider/balanced",
+    "high": { "model": "provider/deep", "thinkingLevel": "high" }
+  }
+}
+```
+
+`low`, `medium`, and `high` are the only tier names. A tier accepts a model spec string as shorthand, or an object with `model` and/or `thinkingLevel`. A tier that sets only one of them keeps the target's other value: the agent's frontmatter, or your session's setting for a generic sub-agent. Without `effort`, delegation behaves exactly as before.
+
+Tiers apply to named agents too. `delegate agent=planner effort=low task=...` runs the planner's prompt and tools on the low tier, which is useful when the task does not need the model configured in the agent's frontmatter.
+
+#### How the calling agent chooses
+
+The tier names are the only shared vocabulary between you and the model, so `delegate`'s guidelines anchor them to task difficulty rather than prompt length:
+
+- `low` — mechanical, fully specified work with a checkable result: locate, extract, list, rename, format, a trivial edit.
+- `medium` — ordinary bounded work: targeted bug fix, small refactor, single-file change, focused test, moderate analysis. The default when unsure.
+- `high` — ambiguous or open-ended work: multi-file change, design, deep debugging, high-stakes review, synthesis across sources, or a cheaper attempt that failed.
+
+The model can still choose badly; the tier it picked appears in the tool call (`[high]`) and in the result's `effort:` metric, so you can correct it or adjust the tier mapping.
+
+### Background delegations
+
+By default `delegate` waits for the sub-agent and returns its result. Add `background=true` when the work is independent and the main agent can continue without it:
+
+```text
+delegate background=true agent=code-explorer effort=low task=...
+```
+
+The call returns immediately with a job id and `status: "running"`. The result stays in the session's job registry; it is never assumed or injected silently. The agent can:
+
+- continue with other work;
+- inspect jobs without blocking with `delegate_status`;
+- wait for one with `delegate_wait jobId=<id>`, or join every pending job with `delegate_wait all=true`.
+
+When a background job finishes, pi-agents sends a session message: the result is ready and the job id to pass to `delegate_wait`. The message uses `followUp`, so it waits for the agent's current work; if the session is idle, it starts a new turn.
+
+Safety rules:
+
+- The default remains blocking. Use `background=true` only when the next step does not depend on the result.
+- A background delegation has no result until `delegate_wait` returns it. The guidelines tell the model to call it before using the output.
+- `delegate_wait` is idempotent: a late or repeated call returns the cached result.
+- Agents with `delegate:` in their frontmatter get `delegate_wait` and `delegate_status` automatically, alongside `delegate`.
+- At most 3 background jobs run at once; a fourth call is refused with an instruction to wait or use blocking mode.
+- Up to 20 jobs stay cached for the session. Eviction prefers results that were already consumed.
+- Jobs are aborted and their cached results dropped on `/reload`, quit, or session shutdown. The 20-minute delegation timeout still applies.
+
+Background delegation is not the same as parallel tool calls: parallel calls still hold the assistant turn until every result returns, while a background job lets the model decide what to do next.
+
+Precedence:
+
+- `<workspace>/.pi/pi-agents.json` overrides `~/.pi/pi-agents.json`, tier by tier.
+- `"delegateEfforts": null` in the workspace disables every tier; `"high": null` disables only that tier.
+- An invalid tier is ignored, so the next source applies. A tier with a valid `model` but an unknown `thinkingLevel` keeps the model and inherits the thinking level.
+
+An `effort` naming a tier that is not configured, or a tier whose model cannot be resolved in your session, refuses the delegation with an explicit message instead of silently running on the parent model.
+
+Delegation targets are authoritative. When the active agent declares `delegate:`, the tool refuses every target outside that list, including the generic sub-agent. Add the reserved `self` entry to allow it:
+
+```yaml
+delegate: self, code-explorer
+```
+
+`self` is reserved: `agent_validate` rejects an agent named `self`, and passing `agent: "self"` asks for the generic sub-agent.
+
+### Sub-sessions stay readable
+
+Each delegation is written to the session store next to your own session, with the caller recorded as its parent. `pi --resume` shows it under that parent, and `pi --session <id>` reopens it, so a sub-agent's full transcript does not disappear with the tool call.
+
+This matters on failure. A rate-limited, timed-out, or cancelled sub-agent returns the error, the sub-session id, and the work it had already completed, instead of a bare `FAILED`:
+
+```text
+FAILED: subagent — 429: {"type":"rate_limit_error","message":"Rate limit exceeded. Please try again later."}
+Sub-session kept: ~/.pi/agent/sessions/<project>/<date>_<id>.jsonl
+Reopen it with: pi --session <id>
+
+Work done before the failure:
+  [OK] bash | find . -maxdepth 2 -type f
+...
+```
+
+### Timeout
+
+A delegated run is capped at **20 minutes** of wall-clock time. Past that, the sub-agent is aborted and returns what it had done so far, plus its sub-session id.
+
+The cap is set in `pi-agents.json`, next to `defaultAgent`:
+
+```json
+{
+  "delegateTimeoutMs": 1200000
+}
+```
+
+- `<workspace>/.pi/pi-agents.json` wins over `~/.pi/pi-agents.json`.
+- `"delegateTimeoutMs": null` in the workspace file resets that workspace to the 20-minute default instead of inheriting the global value.
+- A value that is not a positive finite number is ignored (the next source applies), so a typo never silently removes the cap.
+- It is a cap on the whole run, not an inactivity watchdog: a sub-agent that keeps making slow progress still hits it.
+
+### Models are resolved before the sub-session starts
+
+The target model — from the agent frontmatter or the selected effort tier — is resolved against your session and handed down as a resolved model. A declared `model:` or `delegateEfforts.<level>.model` that cannot be resolved refuses the delegation with an explicit message rather than silently leaving the sub-agent on the session's default model. Providers registered at runtime by another extension (for example `openai-codex-fast`) therefore work inside a sub-session, and a typo in an agent's frontmatter is reported instead of hidden. The sub-session binds its extensions before running, so `session_start` handlers — provider registration, per-session state — see it too.
 
 ## Built-in tools
 
@@ -257,9 +371,10 @@ Locate the relevant flow and return concise file and symbol references. Do not m
 | `model` | no | `provider/model` or a bare model ID. Omitted: current model unchanged. |
 | `thinkingLevel` | no | Reasoning level supported by the selected model. Omitted: current level unchanged. |
 | `useAgentFile` | no | Append the current directory's `AGENTS.md` when `true`. |
-| `delegate` | no | Agent names this agent may delegate to. The `delegate` tool is added automatically. |
+| `delegate` | no | Agent names this agent may delegate to, plus the reserved `self` for agent-less delegation. `delegate`, `delegate_wait`, and `delegate_status` are added automatically. |
+| `requiresTools` | no | Tools the agent cannot work without. Activation is refused when one is unavailable, with the matching install command. |
 
-Every omitted field inherits the current session's setting: `model` and `thinkingLevel` stay as they were, `tools` default to pi's built-in set including `bash`. This keeps definitions minimal — declare only what must differ. The final prompt is composed with selected skills, allowed delegates, optional project context, environment information, and the current date. Use `/agent-prompt` to inspect the effective result.
+Every omitted field inherits the current session's setting: `model` and `thinkingLevel` stay as they were, `tools` default to pi's built-in set including `bash`. This keeps definitions minimal — declare only what must differ. An explicit `effort` on a `delegate` call overrides `model` and `thinkingLevel` for that run. The final prompt is composed with selected skills, allowed delegates, optional project context, environment information, and the current date. Use `/agent-prompt` to inspect the effective result.
 
 ## Development
 

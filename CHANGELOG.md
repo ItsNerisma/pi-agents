@@ -5,6 +5,61 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.0] - 2026-11-30
+
+### Added
+
+- `delegate` accepts an optional `effort` (`low`, `medium`, `high`) that runs the target on a cost/quality tier configured in `pi-agents.json` under `delegateEfforts`.
+- `delegateEfforts` maps each tier to a model and an optional `thinkingLevel`; a tier may set either field, and the other is inherited from the agent frontmatter or the calling session.
+- Workspace effort tiers override global ones tier by tier, with `null` disabling every tier or a single one.
+- `delegate` guidelines explain how to choose a tier by task difficulty: mechanical work for `low`, ordinary bounded work for `medium`, and ambiguous, multi-file, or high-stakes work for `high`.
+- `delegate background=true` returns a job id immediately and keeps the run in a session job registry; `delegate_wait` returns the cached result, and `delegate_status` inspects jobs without blocking.
+- Background jobs send a follow-up message when they finish, and the guidelines require `delegate_wait` before the result is used.
+- Agents with `delegate:` receive `delegate_wait` and `delegate_status` automatically.
+
+### Changed
+
+- Effort tiers apply to named agents too, overriding their frontmatter model and thinking level for that run.
+- An unknown effort tier or a tier model that cannot be resolved refuses the delegation instead of silently inheriting the parent model.
+- Background delegations are capped at 3 concurrent jobs and aborted on session shutdown; blocking delegation remains the default.
+
+### Fixed
+
+- `delegate` registers its prompt guidelines as a static array. The previous lazy getter was ignored by pi, so the agent list and effort guidance never reached the system prompt.
+- Refused delegation calls now return `isError: true`, so the UI marks them as failures instead of successful empty results.
+
+## [2.2.0] - 2026-11-29
+
+### Added
+
+- `delegateTimeoutMs` in `pi-agents.json` sets the wall-clock cap of a delegated run, per workspace then globally, with `null` resetting a workspace to the default.
+- Delegated runs are persisted as child sessions: the sub-session is written next to the caller's session file, appears under its parent in `pi --resume`, and reopens with `pi --session <id>`.
+- `delegate` failure results carry the error, the sub-session id, and the work the sub-agent completed before failing (rate limit, timeout, cancellation) instead of a bare `FAILED`.
+
+### Changed
+
+- The delegation timeout goes from a hardcoded 10 minutes to a configurable 20-minute default.
+- A failed delegation now reports `exitCode: 1`; it previously kept `0` while setting `errorMessage`.
+- A cancelled or timed-out delegation returns its partial transcript instead of throwing, so the tool result keeps its details.
+
+### Fixed
+
+- Delegation resolves the target model in the calling session and passes the resolved model down. A declared `model:` that cannot be resolved now refuses the delegation with an explicit message, instead of silently leaving the sub-agent on the session's default model — which sent every sub-agent of an `openai-codex-fast` session to `opencode-go` and into its rate limit.
+- Sub-sessions bind their extensions, so `session_start` fires for them. A provider that needs per-session setup from its extension (for example `openai-codex-fast`) now works inside a delegated run instead of answering `session is not initialized`.
+
+## [2.1.0] - 2026-11-22
+
+### Added
+
+- Agent-less delegation: `delegate` accepts an omitted `agent` and runs the task in a generic `subagent` that inherits the session's model, thinking level, authentication, and effective tool set, while keeping pi's default system prompt. The reserved `self` entry in an agent's `delegate:` allow-list permits it.
+- `requiresTools` frontmatter field: activation is refused when a tool the agent cannot work without is not registered, with the install command that provides it.
+
+### Changed
+
+- `agent-architect-web`, `planner`, and `agent-skill-creator` now use the single `web_explore` tool from `pi-web-agent` instead of the three `pi-web-access` tools, so external research needs one extension instead of a search-then-fetch round trip.
+- The activation guard is driven by `requiresTools` data instead of a hardcoded agent name.
+- `agent_validate` reports `requiresTools` in its normalized output.
+
 ## [2.0.0] - 2026-08-09
 
 ### Added

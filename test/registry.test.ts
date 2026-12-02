@@ -3,7 +3,12 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { discoverAgents, parseAgentMarkdown } from "../extensions/registry.ts";
+import {
+  DEFAULT_AGENT_TOOLS,
+  discoverAgents,
+  parseAgentMarkdown,
+  resolveTools,
+} from "../extensions/registry.ts";
 
 const validAgent = `---
 name: reviewer
@@ -46,6 +51,56 @@ test("parseAgentMarkdown rejects an empty prompt", () => {
   assert.ok(
     parsed.diagnostics.some((diagnostic) => diagnostic.code === "empty_prompt"),
   );
+});
+
+test("resolveTools injects the delegation helpers with delegate", () => {
+  const parsed = parseAgentMarkdown(
+    `---\nname: orchestrator\ndescription: Routes tasks\ndelegate: [explorer]\n---\n\nDecide.\n`,
+    "project",
+    "/tmp/orchestrator.md",
+  );
+  assert.ok(parsed.agent);
+  assert.deepEqual(resolveTools(parsed.agent), [
+    ...DEFAULT_AGENT_TOOLS,
+    "delegate",
+    "delegate_wait",
+    "delegate_status",
+  ]);
+
+  const explicit = parseAgentMarkdown(
+    `---\nname: orchestrator\ndescription: Routes tasks\ndelegate: [explorer]\ntools: [read, delegate]\n---\n\nDecide.\n`,
+    "project",
+    "/tmp/orchestrator.md",
+  );
+  assert.ok(explicit.agent);
+  assert.deepEqual(resolveTools(explicit.agent), [
+    "read",
+    "delegate",
+    "delegate_wait",
+    "delegate_status",
+  ]);
+
+  const noDelegate = parseAgentMarkdown(
+    `---\nname: reviewer\ndescription: Reviews\ntools: [read]\n---\n\nReview.\n`,
+    "project",
+    "/tmp/reviewer.md",
+  );
+  assert.ok(noDelegate.agent);
+  assert.deepEqual(resolveTools(noDelegate.agent), ["read"]);
+
+  // An explicit `delegate` tool also needs its helpers, even without a
+  // frontmatter allow-list.
+  const manual = parseAgentMarkdown(
+    `---\nname: reviewer\ndescription: Reviews\ntools: [delegate]\n---\n\nReview.\n`,
+    "project",
+    "/tmp/reviewer.md",
+  );
+  assert.ok(manual.agent);
+  assert.deepEqual(resolveTools(manual.agent), [
+    "delegate",
+    "delegate_wait",
+    "delegate_status",
+  ]);
 });
 
 test("parseAgentMarkdown handles delegate as a YAML list", () => {
@@ -97,6 +152,26 @@ Act.
 test("parseAgentMarkdown returns undefined delegate when absent", () => {
   const parsed = parseAgentMarkdown(validAgent, "project", "/tmp/reviewer.md");
   assert.equal(parsed.agent?.delegate, undefined);
+});
+
+test("parseAgentMarkdown handles requiresTools as a YAML list", () => {
+  const md = `---
+name: researcher
+description: Researches externally
+tools: [web_explore]
+requiresTools: [web_explore]
+---
+
+Research.
+`;
+  const parsed = parseAgentMarkdown(md, "project", "/tmp/researcher.md");
+  assert.deepEqual(parsed.agent?.requiresTools, ["web_explore"]);
+  assert.deepEqual(parsed.diagnostics, []);
+});
+
+test("parseAgentMarkdown returns undefined requiresTools when absent", () => {
+  const parsed = parseAgentMarkdown(validAgent, "project", "/tmp/reviewer.md");
+  assert.equal(parsed.agent?.requiresTools, undefined);
 });
 
 test("discovers project, global and system agents with precedence", () => {

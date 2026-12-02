@@ -15,7 +15,9 @@
  * The system prompt is injected natively via `systemPromptOverride` on the
  * resource loader (replaces pi's default prompt without depending on this
  * extension being loaded in the sub-session), composed with a delegation
- * notice, an environment block and the current date.
+ * notice, an environment block and the current date. A generic sub-agent (no
+ * agent definition) keeps pi's own system prompt and receives the same blocks
+ * through `appendSystemPromptOverride` instead.
  *
  * The session emits AgentSessionEvent objects (message_update,
  * tool_execution_start/end, message_end…) consumed in real time via
@@ -36,6 +38,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { getAgentDir } from "./registry.js";
+import { getDelegateTimeoutMs } from "./config.js";
 import {
   currentDateSnippet,
   delegationSnippet,
@@ -44,9 +47,11 @@ import {
 import type {
   AgentConfig,
   AgentResult,
+  AgentRunOptions,
   AgentUsage,
   AgentProgress,
   AgentProgressCallback,
+  DelegationTarget,
 } from "./types.js";
 
 // ─── Formatting helpers ───────────────────────────────────────────────────────
@@ -374,41 +379,112 @@ function resolveModel(runtime: ModelRuntime, modelSpec: string | undefined) {
     : runtime.getModels().find((m) => m.id === modelSpec);
 }
 
-// ─── Execution ────────────────────────────────────────────────────────────────
-
-const AGENT_TIMEOUT_MS = 600_000; // 10 min
+/** `provider/id` label used in metrics and in failure messages. */
+function modelLabel(
+  model: { provider: string; id: string } | undefined,
+  fallback?: string,
+): string | undefined {
+  return model ? `${model.provider}/${model.id}` : fallback;
+}
 
 /**
- * Runs an agent in an isolated in-process SDK session.
+ * Explains why a declared model could not be resolved inside the sub-session.
+ *
+ * Failing loudly matters: `createAgentSession` silently falls back to the
+ * session default when handed `model: undefined`. A provider registered at
+ * runtime by another extension (e.g. `openai-codex-fast`) is unknown to the
+ * fresh ModelRuntime created here, so every sub-agent of such a session used to
+ * land on the default model without a word.
+ */
+export function modelNotAvailableMessage(modelSpec: string): string {
+  return (
+    `Model "${modelSpec}" is not available in the delegated session, so the sub-agent did not run. ` +
+    `Its provider is either unauthenticated here or registered by an extension ` +
+    `that the sub-session cannot resolve before the model is chosen. ` +
+    `Delegate without \`agent\` to inherit the calling model, or point the ` +
+    `agent's \`model:\` frontmatter at a model that resolves in a sub-session.`
+  );
+}
+
+// ─── Execution ────────────────────────────────────────────────────────────────
+
+/**
+ * Runs a delegation target in an isolated in-process SDK session.
+ *
+ * An `agent` target brings its own prompt, tools, model and thinking level. A
+ * `generic` target inherits the caller's settings and pi's default prompt.
  */
 export async function runAgent(
   cwd: string,
-  agent: AgentConfig,
+  target: DelegationTarget,
   task: string,
   signal?: AbortSignal,
   onUpdate?: AgentProgressCallback,
+  options?: AgentRunOptions,
 ): Promise<AgentResult> {
   const startTime = Date.now();
   const agentDir = getAgentDir();
+  // Resolved once per run: the cap is a wall-clock limit on the whole
+  // sub-agent, configurable through `pi-agents.json` (workspace, then global).
+  const timeoutMs = getDelegateTimeoutMs(cwd);
 
-  // Composed prompt: agent .md + delegation notice + environment + date.
+  const agent: AgentConfig | undefined =
+    target.kind === "agent" ? target.agent : undefined;
+  const name = target.kind === "agent" ? target.agent.name : target.label;
+  // An effort tier replaces the target's model and thinking level. A field the
+  // tier leaves out keeps the agent frontmatter (or the caller's) value.
+  const effort = target.effort;
+  const modelSpec =
+    effort?.model?.spec ??
+    (target.kind === "agent" ? target.agent.model : target.model);
+  const thinkingLevel =
+    effort?.thinkingLevel ??
+    (target.kind === "agent"
+      ? target.agent.thinkingLevel
+      : target.thinkingLevel);
+  // The caller's registry is the only one that knows providers registered at
+  // runtime by another extension, so its resolved model wins over a new lookup.
+  const inheritedModel = effort?.model?.resolved ?? target.resolvedModel;
+  // `undefined` means "no restriction" while `[]` means "no tools": a generic
+  // target always carries an explicit list, so an empty inheritance never
+  // silently falls back to the SDK's default tools (read/bash/edit/write).
+  const tools =
+    target.kind === "agent"
+      ? target.agent.tools?.length
+        ? target.agent.tools
+        : undefined
+      : target.tools;
+
+  // Composed prompt blocks: delegation notice + environment + date.
   // (Skills are not resolved here: they live in the parent's loader; the
   // sub-session loads its own if `useAgentFile`/skills support is added later.)
-  const finalPrompt =
-    agent.systemPrompt +
-    delegationSnippet(agent.name) +
-    environmentSnippet(cwd, agent.model) +
+  const snippets =
+    delegationSnippet(name) +
+    environmentSnippet(cwd, modelSpec) +
     currentDateSnippet();
 
   const result: AgentResult = {
-    agent: agent.name,
+    agent: name,
     task,
     exitCode: 0,
     output: "",
     stderr: "",
     usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },
-    model: agent.model,
+    model: modelLabel(inheritedModel, modelSpec),
+    effort: effort?.level,
   };
+
+  // An agent's .md replaces pi's default prompt. A generic sub-agent keeps
+  // pi's prompt (or the user's custom one) and only gets the blocks appended,
+  // so it behaves like a plain, well-tuned pi session.
+  const promptOverride = agent
+    ? { systemPromptOverride: () => agent.systemPrompt + snippets }
+    : {
+        appendSystemPromptOverride: (base: string[]) => [
+          ...base,
+          snippets.trim(),
+        ],
+      };
 
   const state: StreamState = {
     entries: [],
@@ -423,6 +499,7 @@ export async function runAgent(
   };
 
   let wasAborted = false;
+  let timedOut = false;
   let session: AgentSession | undefined;
   let unsubscribe: (() => void) | undefined;
   let tickInterval: ReturnType<typeof setInterval> | undefined;
@@ -439,7 +516,7 @@ export async function runAgent(
     const loader = new DefaultResourceLoader({
       cwd,
       agentDir,
-      systemPromptOverride: () => finalPrompt,
+      ...promptOverride,
       extensionsOverride: (base) => ({
         ...base,
         extensions: base.extensions.filter(
@@ -455,7 +532,32 @@ export async function runAgent(
       authPath: path.join(agentDir, "auth.json"),
       modelsPath: path.join(agentDir, "models.json"),
     });
-    const resolvedModel = resolveModel(modelRuntime, agent.model);
+    // The caller already resolved the model against its own registry, which is
+    // the only one that knows providers registered at runtime by extensions.
+    const resolvedModel =
+      inheritedModel ?? resolveModel(modelRuntime, modelSpec);
+    if (modelSpec && !resolvedModel) {
+      result.exitCode = 1;
+      result.errorMessage = modelNotAvailableMessage(modelSpec);
+      result.durationMs = Date.now() - startTime;
+      return result;
+    }
+    result.model = modelLabel(resolvedModel, result.model);
+
+    // A persisted sub-session survives the run, so a failure can be inspected
+    // (`pi --session <id>`). The header records the caller's session file, which
+    // is what lets session pickers show it as a child.
+    const sessionManager = options?.sessionDir
+      ? SessionManager.create(
+          cwd,
+          options.sessionDir,
+          options.parentSession
+            ? { parentSession: options.parentSession }
+            : undefined,
+        )
+      : SessionManager.inMemory();
+    result.sessionId = sessionManager.getSessionId();
+    result.sessionFile = sessionManager.getSessionFile();
 
     const { session: createdSession } = await createAgentSession({
       cwd,
@@ -464,13 +566,21 @@ export async function runAgent(
       // Native allow-list enforcement — works even for tools registered late
       // by other extensions (e.g. context-mode's MCP bridge, bootstrapped
       // lazily from its own before_agent_start). No custom guard needed.
-      tools: agent.tools?.length ? agent.tools : undefined,
+      // Unknown names are ignored by the SDK; an empty list disables everything.
+      tools,
       model: resolvedModel,
-      thinkingLevel: agent.thinkingLevel as ThinkingLevel | undefined,
-      sessionManager: SessionManager.inMemory(),
+      thinkingLevel: thinkingLevel as ThinkingLevel | undefined,
+      sessionManager,
       modelRuntime,
     });
     session = createdSession;
+
+    // Extensions that do setup on `session_start` — provider registration,
+    // per-session state, model routing — never see that event in an SDK-created
+    // session: the interactive, print and RPC modes emit it themselves through
+    // `bindExtensions()`. Without this call a provider such as
+    // `openai-codex-fast` answers "session is not initialized."
+    await session.bindExtensions({ mode: "print" });
 
     // ── Subscribe: map SDK events to the same StreamState as before ──
     unsubscribe = session.subscribe((event) => {
@@ -493,7 +603,10 @@ export async function runAgent(
       void session?.abort();
     };
 
-    timeoutId = setTimeout(abortSession, AGENT_TIMEOUT_MS);
+    timeoutId = setTimeout(() => {
+      timedOut = true;
+      abortSession();
+    }, timeoutMs);
 
     onAbort = abortSession;
     if (signal?.aborted) {
@@ -511,8 +624,11 @@ export async function runAgent(
     if (timeoutId) clearTimeout(timeoutId);
 
     // ── Finalization ──
-    result.exitCode = wasAborted ? 1 : 0;
-    result.output = state.output;
+    // A failed turn still produced work: keep the transcript so the caller can
+    // read what the sub-agent found before the provider gave up.
+    const partial = snapshot(state, Date.now() - startTime).transcript;
+    result.exitCode = wasAborted || state.errorMessage ? 1 : 0;
+    result.output = state.output || (result.exitCode === 0 ? "" : partial);
     result.usage = { ...state.usage };
     result.model = state.model || result.model;
     result.errorMessage = state.errorMessage;
@@ -531,9 +647,9 @@ export async function runAgent(
     result.thinkingText = state.thinkingText;
 
     if (wasAborted) {
-      throw new Error(
-        `Delegation cancelled or timeout reached (${formatDuration(AGENT_TIMEOUT_MS)})`,
-      );
+      result.errorMessage = timedOut
+        ? `Delegation timed out after ${formatDuration(timeoutMs)}`
+        : `Delegation cancelled`;
     }
 
     return result;

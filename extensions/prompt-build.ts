@@ -21,7 +21,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { effectiveToolNames } from "./effective-tools.js";
-import { discoverAgents } from "./registry.js";
+import { discoverAgents, isSelfDelegateTarget } from "./registry.js";
 import type { AgentConfig } from "./types.js";
 
 // ─── Date ────────────────────────────────────────────────────────────────────
@@ -217,6 +217,9 @@ function xmlEscape(s: string): string {
 /**
  * Renders the agent's frontmatter `delegate:` selection as an XML block.
  * Resolves names against `discoverAgents` to include descriptions.
+ *
+ * The `self` sentinel permits agent-less delegation; it is not reported as a
+ * missing agent and gets its own line in the block.
  */
 export function delegatesSnippet(
   wanted: string[] | undefined,
@@ -225,33 +228,53 @@ export function delegatesSnippet(
   if (!wanted?.length) return { snippet: "", missing: [] };
 
   const available = discoverAgents(cwd);
-  const byName = new Map(available.map((a) => [a.name, a]));
+  // Lookup is case-insensitive, like the `delegate` tool itself, so the prompt
+  // never advertises fewer targets than the gate actually allows.
+  const byName = new Map(available.map((a) => [a.name.toLowerCase(), a]));
   const found: AgentConfig[] = [];
   const missing: string[] = [];
+  let allowGeneric = false;
 
   for (const name of wanted) {
-    const agent = byName.get(name);
+    if (isSelfDelegateTarget(name)) {
+      allowGeneric = true;
+      continue;
+    }
+    const agent = byName.get(name.trim().toLowerCase());
     if (agent) found.push(agent);
     else missing.push(name);
   }
 
-  if (!found.length) return { snippet: "", missing };
+  if (!found.length && !allowGeneric) return { snippet: "", missing };
 
-  const entries = found
-    .map(
-      (a) =>
-        `  <agent>
+  const parts: string[] = [];
+  if (found.length) {
+    const entries = found
+      .map(
+        (a) =>
+          `  <agent>
     <name>${xmlEscape(a.name)}</name>
     <description>${xmlEscape(a.description)}</description>
   </agent>`,
-    )
-    .join("\n");
+      )
+      .join("\n");
+
+    parts.push(
+      `You may delegate sub-tasks to these agents using the \`delegate\` tool. ` +
+        `Each agent works in isolation and returns a self-contained result.\n` +
+        entries,
+    );
+  }
+  if (allowGeneric) {
+    parts.push(
+      `You may also delegate to a generic sub-agent by omitting \`agent\`: it ` +
+        `inherits your model, thinking level and tools, and works in isolation.`,
+    );
+  }
 
   const snippet =
     `\n\n<available_delegates>\n` +
-    `You may delegate sub-tasks to these agents using the \`delegate\` tool. ` +
-    `Each agent works in isolation and returns a self-contained result.\n` +
-    `${entries}\n</available_delegates>`;
+    `${parts.join("\n\n")}\n</available_delegates>`;
   return { snippet, missing };
 }
 

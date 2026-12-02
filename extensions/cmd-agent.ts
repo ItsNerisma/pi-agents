@@ -41,7 +41,42 @@ import {
   type SentPromptRecord,
 } from "./prompt-store.js";
 import { AGENT_TOOLS_VIEW_TYPE, getLatestSentTools } from "./tools-store.js";
-import type { ActiveAgentState } from "./types.js";
+import type { ActiveAgentState, AgentConfig } from "./types.js";
+
+// ── Required tools ──
+
+/** Install command for tools that ship in an external extension. */
+const TOOL_INSTALL_HINTS: Record<string, string> = {
+  web_explore: "pi install npm:@demigodmode/pi-web-agent",
+};
+
+/**
+ * Tools listed in `requiresTools` that this pi does not register.
+ *
+ * Declared `tools` are only an allow-list, so a missing entry is dropped
+ * silently. A hard requirement is different: an agent whose prompt claims it
+ * verified externally should not run without the tool that makes it possible.
+ */
+function findMissingRequiredTools(
+  pi: ExtensionAPI,
+  agent: AgentConfig,
+): string[] {
+  if (!agent.requiresTools?.length) return [];
+  const available = new Set(pi.getAllTools().map((tool) => tool.name));
+  return agent.requiresTools.filter((name) => !available.has(name));
+}
+
+/** Install guidance for the missing tools, or a generic fallback. */
+function describeMissingTools(missing: string[]): string {
+  const hints = [
+    ...new Set(missing.map((name) => TOOL_INSTALL_HINTS[name]).filter(Boolean)),
+  ];
+  if (!hints.length) {
+    return "Install the extension that provides them, then run /reload.";
+  }
+  const quoted = hints.map((hint) => `"${hint}"`).join(" or ");
+  return `Install ${quoted}, then run /reload.`;
+}
 
 // ── Activate an agent ──
 export async function activateAgent(
@@ -58,20 +93,13 @@ export async function activateAgent(
     return;
   }
 
-  if (agent.name === "agent-architect-web") {
-    const available = new Set(pi.getAllTools().map((tool) => tool.name));
-    const missing = [
-      "web_search",
-      "fetch_content",
-      "get_search_content",
-    ].filter((name) => !available.has(name));
-    if (missing.length) {
-      ctx.ui.notify(
-        `Agent "${agent.name}" requires pi-web-access (missing: ${missing.join(", ")}). Install it with "pi install npm:pi-web-access", then run /reload; or use /agent agent-architect.`,
-        "error",
-      );
-      return;
-    }
+  const missingTools = findMissingRequiredTools(pi, agent);
+  if (missingTools.length) {
+    ctx.ui.notify(
+      `Agent "${agent.name}" needs unavailable tools: ${missingTools.join(", ")}. ${describeMissingTools(missingTools)}`,
+      "error",
+    );
+    return;
   }
 
   // Apply settings (keeping the original restore point on a first switch),

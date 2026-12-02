@@ -8,9 +8,7 @@ tools:
   - find
   - grep
   - read
-  - web_search
-  - fetch_content
-  - get_search_content
+  - web_explore
 delegate:
   - code-explorer
 useAgentFile: true
@@ -45,7 +43,7 @@ Borne les recherches, ignore les dépendances et artefacts générés sauf s’i
 
 ## Recherche web
 
-N’utilise `web_search`, `fetch_content` ou `get_search_content` que si l’utilisateur demande explicitement une recherche web, une vérification documentaire externe ou des informations à jour. Sinon, ne consulte pas le web, même si cela pourrait être utile.
+N’utilise `web_explore` que si l’utilisateur demande explicitement une recherche web, une vérification documentaire externe ou des informations à jour. Sinon, ne consulte pas le web, même si cela pourrait être utile.
 
 Quand le web est demandé :
 

@@ -21,7 +21,72 @@ export const DEFAULT_AGENT_TOOLS = [
   "ask_user_question",
 ];
 
+/** Tools injected together whenever an agent may delegate. */
+export const DELEGATION_TOOLS = [
+  "delegate",
+  "delegate_wait",
+  "delegate_status",
+] as const;
+
 export const AGENT_NAME_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
+
+/**
+ * Reserved `delegate:` entry that also permits agent-less delegation to a
+ * generic sub-agent. The name is reserved: an agent file named `self.md` is
+ * shadowed by the sentinel.
+ */
+export const SELF_DELEGATE_TARGET = "self";
+
+/** Whether a `delegate:` entry (or a `delegate` call target) is the sentinel. */
+export function isSelfDelegateTarget(name: string): boolean {
+  return name.trim().toLowerCase() === SELF_DELEGATE_TARGET;
+}
+
+/** Why a delegation request was refused, ready for the tool result. */
+export interface DelegationRefusal {
+  /** Message returned to the orchestrating agent. */
+  message: string;
+  /** Short reason recorded in the tool result details. */
+  errorMessage: string;
+}
+
+/**
+ * Authoritative `delegate:` gate. The prompt is advisory; this is the check the
+ * `delegate` tool actually applies.
+ *
+ * Returns `undefined` when the request is allowed — including when no agent is
+ * active or the active agent declares no allow-list. An agent-less request
+ * (`requestedAgent` undefined) is matched against the `self` sentinel.
+ */
+export function checkDelegationTarget(
+  activeAgent: AgentConfig | undefined,
+  requestedAgent: string | undefined,
+): DelegationRefusal | undefined {
+  const allowedTargets = activeAgent?.delegate;
+  if (!activeAgent || !allowedTargets?.length) return undefined;
+
+  const activeName = activeAgent.name;
+  const wanted = requestedAgent ?? SELF_DELEGATE_TARGET;
+  if (
+    allowedTargets.some((n) => n.trim().toLowerCase() === wanted.toLowerCase())
+  ) {
+    return undefined;
+  }
+
+  const available = allowedTargets.join(", ");
+  if (requestedAgent) {
+    return {
+      message: `Agent "${activeName}" cannot delegate to "${requestedAgent}". Allowed targets: ${available}`,
+      errorMessage: `Delegation denied: "${requestedAgent}" is not in ${activeName}'s delegate allow-list.`,
+    };
+  }
+  return {
+    message:
+      `Agent "${activeName}" cannot delegate to a generic sub-agent. Allowed targets: ${available}. ` +
+      `Add "${SELF_DELEGATE_TARGET}" to its delegate list to allow it.`,
+    errorMessage: `Delegation denied: ${activeName}'s delegate allow-list does not include "${SELF_DELEGATE_TARGET}".`,
+  };
+}
 export const AGENT_FRONTMATTER_FIELDS = new Set([
   "name",
   "description",
@@ -31,6 +96,7 @@ export const AGENT_FRONTMATTER_FIELDS = new Set([
   "thinkingLevel",
   "useAgentFile",
   "delegate",
+  "requiresTools",
 ]);
 export const THINKING_LEVELS = new Set([
   "off",
@@ -65,7 +131,7 @@ function asString(v: unknown): string | undefined {
 /** Accepts a YAML list or a comma-separated string, matching loader semantics. */
 function asList(
   value: unknown,
-  field: "tools" | "skills" | "delegate",
+  field: "tools" | "skills" | "delegate" | "requiresTools",
   diagnostics: AgentDiagnostic[],
 ): string[] | undefined {
   if (value === undefined) return undefined;
@@ -184,6 +250,13 @@ export function parseAgentMarkdown(
         message: `Agent name must match ${AGENT_NAME_PATTERN}`,
       });
     }
+    if (isSelfDelegateTarget(name)) {
+      diagnostics.push({
+        severity: "error",
+        code: "reserved_name",
+        message: `"${SELF_DELEGATE_TARGET}" is reserved for agent-less delegation`,
+      });
+    }
     const basename = path.basename(filePath, path.extname(filePath));
     const expectedName =
       source === "system" ? basename.toLowerCase() : basename;
@@ -233,6 +306,11 @@ export function parseAgentMarkdown(
 
   const useAgentFile = asBool(frontmatter.useAgentFile, diagnostics);
   const delegate = asList(frontmatter.delegate, "delegate", diagnostics);
+  const requiresTools = asList(
+    frontmatter.requiresTools,
+    "requiresTools",
+    diagnostics,
+  );
   const agent =
     name && description
       ? {
@@ -247,6 +325,7 @@ export function parseAgentMarkdown(
           filePath,
           useAgentFile,
           delegate,
+          requiresTools,
         }
       : undefined;
 
@@ -343,8 +422,9 @@ export function findAgent(cwd: string, name: string): AgentConfig | undefined {
 
 /**
  * Effective tool list for an agent: explicit `tools:` or `DEFAULT_AGENT_TOOLS`,
- * with `delegate` injected exactly once when `agent.delegate` names at least
- * one allowed agent and `delegate` is not already present.
+ * with the delegation tools injected when `agent.delegate` names at least one
+ * allowed agent. `delegate_wait` and `delegate_status` are required to consume
+ * a background delegation, so they travel with `delegate`.
  *
  * Callers that need this logic: activation, hook guard, effective-tools.
  * Runner.ts does NOT use this because sub‑agents must not re‑delegate.
@@ -353,8 +433,10 @@ export function resolveTools(agent: AgentConfig): string[] {
   const base = agent.tools?.length
     ? [...agent.tools]
     : [...DEFAULT_AGENT_TOOLS];
-  if (agent.delegate?.length && !base.includes("delegate")) {
-    base.push("delegate");
+  if (agent.delegate?.length || base.includes("delegate")) {
+    for (const tool of DELEGATION_TOOLS) {
+      if (!base.includes(tool)) base.push(tool);
+    }
   }
   return base;
 }

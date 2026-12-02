@@ -176,6 +176,35 @@ test("rejects unknown delegate references", async () => {
   }
 });
 
+test("accepts the `self` sentinel as a delegate target", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-agents-architect-"));
+  const agentsDir = join(cwd, ".pi", "agents");
+  mkdirSync(agentsDir, { recursive: true });
+  writeFileSync(
+    join(agentsDir, "explorer.md"),
+    `---\nname: explorer\ndescription: Explores code\n---\n\nExplore.\n`,
+  );
+  writeFileSync(
+    join(agentsDir, "orchestrator.md"),
+    `---\nname: orchestrator\ndescription: Routes tasks\ndelegate: [self, explorer]\ntools: [read]\n---\n\nAct.\n`,
+  );
+
+  try {
+    const { execute } = harness(cwd);
+    const validation = await execute("agent_validate", {
+      scope: "project",
+      name: "orchestrator",
+    });
+    assert.equal(validation.details.valid, true);
+    assert.deepEqual(validation.details.normalized?.delegate, [
+      "self",
+      "explorer",
+    ]);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
 test("rejects missing and symlinked final agents", async () => {
   const cwd = mkdtempSync(join(tmpdir(), "pi-agents-architect-"));
   const agents = join(cwd, ".pi", "agents");

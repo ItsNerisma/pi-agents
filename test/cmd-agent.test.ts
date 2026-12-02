@@ -42,7 +42,8 @@ rmSync(compiled, { recursive: true, force: true });
 const webArchitect = `---
 name: agent-architect-web
 description: Web architect
-tools: [web_search, fetch_content, get_search_content]
+tools: [web_explore]
+requiresTools: [web_explore]
 ---
 
 Design agents.
@@ -108,7 +109,7 @@ Work locally.
   }
 });
 
-test("refuses the web architect when pi-web-access is unavailable", async () => {
+test("refuses an agent whose required tool is unavailable", async () => {
   const root = mkdtempSync(join(tmpdir(), "pi-agents-cmd-"));
   const previousDir = process.env.PI_CODING_AGENT_DIR;
   const notifications: Array<{ message: string; level: string }> = [];
@@ -149,7 +150,7 @@ test("refuses the web architect when pi-web-access is unavailable", async () => 
     assert.deepEqual(notifications, [
       {
         message:
-          'Agent "agent-architect-web" requires pi-web-access (missing: web_search, fetch_content, get_search_content). Install it with "pi install npm:pi-web-access", then run /reload; or use /agent agent-architect.',
+          'Agent "agent-architect-web" needs unavailable tools: web_explore. Install "pi install npm:@demigodmode/pi-web-agent", then run /reload.',
         level: "error",
       },
     ]);

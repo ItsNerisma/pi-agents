@@ -12,6 +12,7 @@ import {
   DEFAULT_AGENT_TOOLS,
   discoverAgents,
   getAgentDirectories,
+  isSelfDelegateTarget,
   parseAgentMarkdown,
   type AgentDiagnostic,
 } from "./registry.js";
@@ -44,6 +45,7 @@ interface ValidationResult {
     tools?: string[];
     skills?: string[] | false;
     delegate?: string[];
+    requiresTools?: string[];
     model?: string;
     thinkingLevel?: string;
     useAgentFile: boolean;
@@ -243,9 +245,15 @@ export function registerArchitectTools(pi: ExtensionAPI): void {
       }
 
       if (agent.delegate?.length) {
-        const knownAgents = new Set(discoverAgents(ctx.cwd).map((a) => a.name));
+        // Case-insensitive, like the `delegate` tool: a capitalised entry must
+        // not be reported as unknown when the tool would accept it.
+        const knownAgents = new Set(
+          discoverAgents(ctx.cwd).map((a) => a.name.toLowerCase()),
+        );
         for (const name of agent.delegate) {
-          if (!knownAgents.has(name)) {
+          // `self` is the reserved sentinel for agent-less delegation.
+          if (isSelfDelegateTarget(name)) continue;
+          if (!knownAgents.has(name.trim().toLowerCase())) {
             addDiagnostic(
               diagnostics,
               "error",
@@ -356,6 +364,7 @@ export function registerArchitectTools(pi: ExtensionAPI): void {
         tools: agent.tools,
         skills: agent.skills,
         delegate: agent.delegate,
+        requiresTools: agent.requiresTools,
         model: agent.model,
         thinkingLevel: agent.thinkingLevel,
         useAgentFile: !!agent.useAgentFile,

@@ -12,9 +12,7 @@ tools:
   - agent_capabilities
   - skill_validate
   - skill_save
-  - web_search
-  - fetch_content
-  - get_search_content
+  - web_explore
   - ask_user_question
 thinkingLevel: medium
 useAgentFile: true
